@@ -441,8 +441,8 @@ def _pint(b, i, prefix):
             raise ValueError('integer too long')
 
 
-def _pstr(b, i, prefix):
-    """String literal: [H flag at bit `prefix`] length(prefix) bytes -> (text, next index)."""
+def _pstr_raw(b, i, prefix):
+    """String literal: [H flag at bit `prefix`] length(prefix) bytes -> (bytes, next index)."""
     huff = bool(b[i] & (1 << prefix))
     n, i = _pint(b, i, prefix)
     if i + n > len(b):
@@ -450,19 +450,180 @@ def _pstr(b, i, prefix):
     raw = bytes(b[i:i + n])
     if huff:
         raw = _huff_decode(raw)
-    return raw.decode('utf-8', 'replace'), i + n
+    return raw, i + n
 
 
-# ── QPACK field sections ──────────────────────────────────────────────────────────────────────────────────
+def _pstr(b, i, prefix):
+    """Like _pstr_raw, but returns the text."""
+    raw, i = _pstr_raw(b, i, prefix)
+    return raw.decode('utf-8', 'replace'), i
 
-def _decode_fields(block):
-    """Returns (headers, uses_dynamic_table). headers: list of (name, value)."""
+
+# ── QPACK dynamic table (RFC 9204 section 3) ────────────────────────────────────────────────────────────────
+
+class _DynamicTable:
+    """The dynamic table of one QPACK encoder, addressed by absolute index (the order of insertion, from 0)."""
+
+    def __init__(self):
+        self.capacity = 0
+        self.peak_capacity = 0
+        self.count = 0                      # entries inserted so far
+        self._dropped = 0                   # absolute index of the oldest entry still held
+        self._entries = []                  # (name, value) as bytes
+        self._size = 0
+
+    def set_capacity(self, capacity):
+        self.capacity = capacity
+        self.peak_capacity = max(self.peak_capacity, capacity)
+        self._evict(capacity)
+
+    def insert(self, name, value):
+        size = len(name) + len(value) + 32
+        if size > self.capacity:
+            raise ValueError('entry larger than the table')
+        self._evict(self.capacity - size)
+        self._entries.append((name, value))
+        self._size += size
+        self.count += 1
+
+    def duplicate(self, relative):
+        self.insert(*self.raw(self.count - 1 - relative))
+
+    def raw(self, absolute):
+        if absolute < self._dropped or absolute >= self.count:
+            raise KeyError(absolute)
+        return self._entries[absolute - self._dropped]
+
+    def lookup(self, absolute):
+        name, value = self.raw(absolute)
+        return name.decode('utf-8', 'replace'), value.decode('utf-8', 'replace')
+
+    def _evict(self, limit):
+        while self._size > limit and self._entries:
+            name, value = self._entries.pop(0)
+            self._size -= len(name) + len(value) + 32
+            self._dropped += 1
+
+
+def _static_name(index):
+    if index >= len(_STATIC):
+        raise ValueError('static index out of range')
+    return _STATIC[index][0].encode()
+
+
+def _read_encoder_stream(table, data, stop_at=None):
+    """Applies the encoder instructions in `data`, up to the point where the table holds `stop_at` entries if that is given.
+    An instruction cut off at the end is ignored."""
     i = 0
-    ric, i = _pint(block, i, 8)                 # required insert count (encoded)
-    _delta, i = _pint(block, i, 7)              # delta base (the sign bit is part of the first byte)
+    while i < len(data) and (stop_at is None or table.count < stop_at):
+        b = data[i]
+        try:
+            if b & 0x80:                        # insert with name reference
+                static = bool(b & 0x40)
+                index, i = _pint(data, i, 6)
+                value, i = _pstr_raw(data, i, 7)
+                name = _static_name(index) if static else table.raw(table.count - 1 - index)[0]
+                table.insert(name, value)
+            elif b & 0x40:                      # insert with literal name
+                name, i = _pstr_raw(data, i, 5)
+                value, i = _pstr_raw(data, i, 7)
+                table.insert(name, value)
+            elif b & 0x20:                      # set dynamic table capacity
+                capacity, i = _pint(data, i, 5)
+                table.set_capacity(capacity)
+            else:                               # duplicate
+                index, i = _pint(data, i, 5)
+                table.duplicate(index)
+        except IndexError:
+            return
+        except KeyError:
+            raise ValueError('instruction refers to an entry that is not in the table')
+
+
+def _required_insert_count(encoded, max_capacity, total_inserts):
+    """RFC 9204 section 4.5.1.1: the encoded value wraps around twice the number of entries the table can hold."""
+    if encoded == 0:
+        return 0
+    max_entries = max_capacity // 32
+    full_range = 2 * max_entries
+    if full_range == 0 or encoded > full_range:
+        raise ValueError('required insert count out of range')
+    max_value = total_inserts + max_entries
+    wrapped = (max_value // full_range) * full_range
+    count = wrapped + encoded - 1
+    if count > max_value:
+        if count <= full_range:
+            raise ValueError('required insert count out of range')
+        count -= full_range
+    if count == 0:
+        raise ValueError('required insert count out of range')
+    return count
+
+
+# ── QPACK field sections ────────────────────────────────────────────────────────────────────────────────────
+
+class _Encoder:
+    """The instructions of one side's QPACK encoder stream, and where the packet being shown falls in them."""
+
+    def __init__(self, data, before, max_capacity):
+        self.data = data                    # without the stream type byte
+        self.before = before                # how many of those bytes were logged before the packet being shown
+        self.max_capacity = max_capacity    # QPACK_MAX_TABLE_CAPACITY from the other side's SETTINGS, or None
+
+
+def _section_table(encoded_count, negative, delta, table_source):
+    """(table, base, problem) for a field section that refers to the dynamic table.
+
+    The table is the one the decoder had when it read the section, so only as many inserts are applied as the section
+    needs: later inserts may already have evicted entries the section uses."""
+    if table_source is None:
+        return None, 0, 'no other packets are available to build the QPACK table'
+    encoder, problem = table_source()
+    if encoder is None:
+        return None, 0, problem
+    try:
+        known = _DynamicTable()
+        _read_encoder_stream(known, encoder.data[:encoder.before])
+        capacity = encoder.max_capacity if encoder.max_capacity is not None else known.peak_capacity
+        required = _required_insert_count(encoded_count, capacity, known.count)
+    except ValueError:
+        return None, 0, 'the required insert count of this field section could not be decoded'
+    table = _DynamicTable()
+    try:
+        _read_encoder_stream(table, encoder.data, stop_at=required)
+    except ValueError as e:
+        return None, 0, 'the QPACK encoder stream could not be read (%s)' % e
+    if table.count < required:
+        return None, 0, 'this field section needs %d table inserts, the packets of this connection hold %d' % (required, table.count)
+    base = required - delta - 1 if negative else required + delta
+    if base < 0:
+        return None, 0, 'the base of this field section is invalid'
+    return table, base, None
+
+
+def _decode_fields(block, table_source=None):
+    """Returns (headers, problem). headers is a list of (name, value). When the section refers to the dynamic table and
+    the entries cannot be found, those headers keep a placeholder name and `problem` says why; otherwise it is None.
+    `table_source` is called only if the section needs the table, and returns (_Encoder, problem)."""
+    encoded_count, i = _pint(block, 0, 8)
+    negative = bool(block[i] & 0x80)
+    delta, i = _pint(block, i, 7)
+    table, base, problem = (None, 0, None)
+    if encoded_count:
+        table, base, problem = _section_table(encoded_count, negative, delta, table_source)
+
+    def entry(absolute):
+        nonlocal problem
+        if table is None:
+            problem = problem or 'the field section refers to the QPACK table but declares no inserts'
+            return None
+        try:
+            return table.lookup(absolute)
+        except KeyError:
+            problem = 'table entry %d is not in the table (evicted or never sent)' % absolute
+            return None
+
     headers = []
-    dynamic = ric != 0
-    dyn = ''                                    # the dynamic table is built by another stream: no value here
     while i < len(block):
         b = block[i]
         if b & 0x80:                            # indexed field line
@@ -473,8 +634,7 @@ def _decode_fields(block):
                     raise ValueError('static index out of range')
                 headers.append(_STATIC[idx])
             else:
-                dynamic = True
-                headers.append(('[dynamic table entry %d]' % idx, dyn))
+                headers.append(entry(base - 1 - idx) or ('[dynamic table entry %d]' % idx, ''))
         elif b & 0x40:                          # literal with name reference
             static = bool(b & 0x10)
             idx, i = _pint(block, i, 4)
@@ -484,22 +644,80 @@ def _decode_fields(block):
                     raise ValueError('static index out of range')
                 headers.append((_STATIC[idx][0], value))
             else:
-                dynamic = True
-                headers.append(('[dynamic table entry %d]' % idx, value))
+                found = entry(base - 1 - idx)
+                headers.append((found[0] if found else '[dynamic table entry %d]' % idx, value))
         elif b & 0x20:                          # literal with literal name
             name, i = _pstr(block, i, 3)
             value, i = _pstr(block, i, 7)
             headers.append((name, value))
         elif b & 0x10:                          # indexed, post-base
             idx, i = _pint(block, i, 4)
-            dynamic = True
-            headers.append(('[dynamic table entry (post-base) %d]' % idx, dyn))
+            headers.append(entry(base + idx) or ('[dynamic table entry (post-base) %d]' % idx, ''))
         else:                                   # literal with post-base name reference
             idx, i = _pint(block, i, 3)
             value, i = _pstr(block, i, 7)
-            dynamic = True
-            headers.append(('[dynamic table entry (post-base) %d]' % idx, value))
-    return headers, dynamic
+            found = entry(base + idx)
+            headers.append((found[0] if found else '[dynamic table entry (post-base) %d]' % idx, value))
+    return headers, problem
+
+
+# ── the QPACK encoder stream of a connection, from its packets ──────────────────────────────────────────────
+
+def _stream_data(packets, side, stream_type, shown_id=None):
+    """(data, before) for the first unidirectional stream started by `side` that has this type: its bytes after the type
+    byte, and how many of them came in packets logged before packet `shown_id` (all of them when that is None).
+    (None, 0) when there is no such stream. The low two bits of a QUIC stream id say who started it and whether it is
+    unidirectional."""
+    unidirectional = 2 if side == 'Client' else 3
+    chunks = {}
+    for p in sorted(packets, key=lambda p: p['packet_id']):
+        stream = p['stream_id']
+        if p['dropped'] or stream < 0 or stream & 3 != unidirectional:
+            continue
+        chunks.setdefault(stream, []).append((p['packet_id'], bytes(p['forwarded_data'])))
+    for parts in chunks.values():
+        data = b''.join(chunk for _id, chunk in parts)
+        if data[:1] != bytes([stream_type]):
+            continue
+        before = len(data) if shown_id is None else sum(len(chunk) for packet_id, chunk in parts if packet_id < shown_id)
+        return data[1:], max(before - 1, 0)
+    return None, 0
+
+
+def _max_table_capacity(control):
+    """QPACK_MAX_TABLE_CAPACITY from the SETTINGS frame at the start of a control stream, or None."""
+    for ftype, _length, payload, complete in _frames(control or b''):
+        if ftype == 0x04 and complete:
+            try:
+                for name, value in _settings(payload):
+                    if name == 'QPACK_MAX_TABLE_CAPACITY':
+                        return value
+            except IndexError:
+                pass
+            return None
+    return None
+
+
+def _table_for(api, data):
+    """(_Encoder, problem): the QPACK encoder stream of the side that wrote the packet being shown, taken from the packets
+    of its connection. A request can be logged before the inserts it needs, so packets after it are used too."""
+    if api is None or not hasattr(api, 'get_packets'):
+        return None, 'this version of InterceptSuite does not give extensions the other packets of a connection'
+    try:
+        packets = list(api.get_packets())
+    except Exception as e:
+        return None, 'the other packets of this connection could not be read (%s)' % e
+
+    side = 'Client' if str(data.get('direction', '')).startswith('Client') else 'Server'
+    peer = 'Server' if side == 'Client' else 'Client'
+    shown_id = data.get('packet_id') or None            # 0 means a draft that is not in the history
+    encoder, before = _stream_data(packets, side, 0x02, shown_id)
+    if encoder is None:
+        if any(p['direction'].startswith(side) and p['stream_id'] < 0 for p in packets):
+            return None, 'the packets of this connection carry no stream id, so the QPACK encoder stream cannot be found'
+        return None, 'no QPACK encoder stream was found in the packets of this connection'
+    control, _ = _stream_data(packets, peer, 0x00)
+    return _Encoder(encoder, before, _max_table_capacity(control)), None
 
 
 # ── HTTP/3 frames and streams ─────────────────────────────────────────────────────────────────────────────
@@ -606,13 +824,15 @@ def _hexdump(b, limit=256):
 
 def _render_message(frames, total_len, headers):
     """A request or response stream whose first real frame is HEADERS: start line, headers, blank line, body."""
-    hdrs = headers[0]
+    hdrs, problem = headers
     status = _hdr_get(hdrs, ':status')
     if status is not None:
         lines = ['HTTP/3 %s' % status]
     else:
         lines = ['%s %s://%s%s HTTP/3' % (_hdr_get(hdrs, ':method') or '?', _hdr_get(hdrs, ':scheme') or 'https',
                                            _hdr_get(hdrs, ':authority') or '', _hdr_get(hdrs, ':path') or '')]
+    if problem:
+        lines.append('[headers in brackets could not be read from the QPACK table: %s]' % problem)
     for k, v in hdrs:
         if not k.startswith(':'):
             lines.append('%s: %s' % (k, v))
@@ -631,7 +851,7 @@ def _render_message(frames, total_len, headers):
     return '\n'.join(lines)
 
 
-def _decode(raw):
+def _decode(raw, table_source=None):
     """Returns the text for this entry, or None when it is not something this extension can read."""
     if len(raw) < 2:
         return None
@@ -662,7 +882,7 @@ def _decode(raw):
             k += 1
         if k < len(fr) and fr[k][0] == 0x01 and fr[k][3]:
             try:
-                headers = _decode_fields(fr[k][2])
+                headers = _decode_fields(fr[k][2], table_source)
             except (IndexError, ValueError):
                 headers = None
             if headers is not None:
@@ -791,8 +1011,8 @@ def _body_of(frames, hdrs):
     return text, complete
 
 
-def _message(raw):
-    """(frames, index of the HEADERS frame, (headers, dynamic)) for a request/response entry, else None."""
+def _message(raw, table_source=None):
+    """(frames, index of the HEADERS frame, (headers, problem)) for a request/response entry, else None."""
     fr = _frames(raw)
     k = 0
     while k < len(fr) and _is_grease(fr[k][0]):
@@ -800,7 +1020,7 @@ def _message(raw):
     if k >= len(fr) or fr[k][0] != 0x01 or not fr[k][3]:
         return None
     try:
-        headers = _decode_fields(fr[k][2])
+        headers = _decode_fields(fr[k][2], table_source)
     except (IndexError, ValueError):
         return None
     names = [h[0] for h in headers[0]]
@@ -844,15 +1064,15 @@ def _parse_edit(text, orig_hdrs):
     return pseudo + headers, body
 
 
-def _encode(raw, edited):
+def _encode(raw, edited, table_source=None):
     """Raw bytes of the entry with the edit applied, or None when nothing changed / it cannot be applied safely."""
-    msg = _message(raw)
+    msg = _message(raw, table_source)
     if msg is None:
         return None
-    frames, k, (ohdrs, dynamic) = msg
-    if dynamic or any(n.startswith('[dynamic') for n, _v in ohdrs):
-        return None                                     # the dynamic table is not here: cannot rebuild these headers
-    original = _decode(raw)
+    frames, k, (ohdrs, problem) = msg
+    if problem:
+        return None                                     # some headers are unknown: they cannot be rebuilt
+    original = _decode(raw, table_source)
     if original is None:
         return None
     if edited.replace('\r\n', '\n').strip() == original.replace('\r\n', '\n').strip():
@@ -886,6 +1106,19 @@ def _encode(raw, edited):
 
 class _HTTP3Handler:
 
+    def __init__(self, api=None):
+        self._api = api
+
+    def _table_source(self, data):
+        """Builds the QPACK table at most once per call, and only if a header block needs it."""
+        built = []
+
+        def source():
+            if not built:
+                built.append(_table_for(self._api, data))
+            return built[0]
+        return source
+
     def _raw(self, data):
         try:
             arr = data.get('raw_data')
@@ -905,13 +1138,13 @@ class _HTTP3Handler:
         if alpn is not None and not str(alpn).lower().startswith('h3'):
             return False
         try:
-            return _decode(self._raw(data)) is not None
+            return _decode(self._raw(data), self._table_source(data)) is not None
         except Exception:
             return False
 
     def fetchdata(self, data):
         try:
-            text = _decode(self._raw(data))
+            text = _decode(self._raw(data), self._table_source(data))
         except Exception as e:
             return 'HTTP/3 decoder error: %s' % e
         return text if text is not None else ''
@@ -924,7 +1157,7 @@ class _HTTP3Handler:
         if not raw:
             return None
         try:
-            out = _encode(raw, edited)
+            out = _encode(raw, edited, self._table_source(data))
         except Exception:
             return None                          # never send half-built bytes
         return out.decode(_LAT1) if out is not None else None
@@ -934,6 +1167,6 @@ class InterceptSuiteExtension:
 
     def register_interceptor_api(self, interceptor):
         interceptor.set_extension_name('HTTP/3 Decoder')
-        interceptor.set_extension_version('1.0.0')
-        interceptor.AddDataViewerTab('HTTP/3', _HTTP3Handler())
+        interceptor.set_extension_version('1.1.0')
+        interceptor.AddDataViewerTab('HTTP/3', _HTTP3Handler(interceptor))
         ExtensionLogger.Log('HTTP/3 Decoder loaded')
