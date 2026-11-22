@@ -15,6 +15,7 @@ Extensions let you decode, display, and re-encode protocol-specific traffic inte
 | [mssql](mssql/) | Microsoft SQL Server (TDS) | 1433 | Decodes and re-encodes TDS PRELOGIN, LOGIN7 (incl. credentials), SQLBatch, RPC, and query result tokens |
 | [dns](dns/) | DNS | 53 | Decodes and re-encodes DNS queries/responses (UDP and TCP-framed) |
 | [http3](http3/) | HTTP/3 (QUIC) | 443 | Decodes HTTP/3 request and response streams to plain HTTP text (method, URL, headers via QPACK, body decompressed: gzip, deflate; br and zstd when the `brotli` / `zstandard` Python modules are installed) and re-encodes edits (QPACK headers, frame lengths, recompressed body, updated content-length). Headers that use the QPACK dynamic table are resolved from the encoder stream in the earlier packets of the connection |
+| [java-rmi](java-rmi/) | Java RMI (JRMP) | 1099, and the port of each exported object | Decodes Java RMI calls and returns, and the Java serialization inside them, to JSON and re-encodes edits (lengths, handles, block sizes and class descriptors are worked out again). Shows where a stub points, so its host and port can be changed. Objects that use `Externalizable` without block mode cannot be read |
 
 
 ## Documentation
